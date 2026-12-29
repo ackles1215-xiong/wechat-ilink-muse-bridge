@@ -1,0 +1,89 @@
+name: Stable bridge
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+concurrency: stable-bridge
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.repository == 'ackles1215-xiong/wechat-ilink-muse-bridge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.stage.outputs.ref }}
+      tag: ${{ steps.stage.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=gfydfhcf/wechat-ilink-muse-bridge
+          git remote add upstream https://github.com/$upstream.git
+          git fetch --no-tags upstream main
+          git push origin refs/remotes/upstream/main:refs/heads/upstream-sync
+          tag=v$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' ilink.py)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            new=$(gh api repos/$upstream/releases/latest --jq .tag_name)
+            [[ "$new" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            if dpkg --compare-versions "${new#v}" le "${tag#v}"; then exit 0; fi
+            git fetch --no-tags upstream "refs/tags/$new"
+            ref=$(git rev-parse 'FETCH_HEAD^{commit}')
+            git merge-base --is-ancestor "$ref" upstream/main
+            python3 -I .github/promote.py "$ref" "$new"
+            git config user.name github-actions
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -am "Stage $new"
+            git push origin "HEAD:refs/heads/candidate-$new"
+            tag=$new
+          fi
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install -r requirements.txt
+          for f in examples/muse-hook/*.sh; do bash -n "$f"; done
+          python -m unittest discover -s tests
+  publish:
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          for f in ilink.py AGENTS.md examples/muse-hook/*.sh; do
+            echo "$(basename "$f") sha256: $(sha256sum "$f" | cut -d' ' -f1)"
+          done > "$RUNNER_TEMP/notes"
+          git push origin HEAD:refs/heads/main
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes"
